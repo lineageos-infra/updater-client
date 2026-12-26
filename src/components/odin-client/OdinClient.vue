@@ -42,8 +42,10 @@
     <div v-show="ready" class="mb-4 justify-center">
       <!-- Action buttons -->
       <div class="flex flex-wrap">
-        <button class="btn mr-3 mb-3 px-4 py-1" @click="promptFlashImage">Flash partition</button>
-        <button class="btn mr-3 mb-3 px-4 py-1" @click="reboot">Reboot</button>
+        <button class="btn mr-3 mb-3 px-4 py-1" :disabled="busy" @click="promptFlashImage">
+          Flash partition
+        </button>
+        <button class="btn mr-3 mb-3 px-4 py-1" :disabled="busy" @click="reboot">Reboot</button>
       </div>
 
       <!-- Hidden file input -->
@@ -51,11 +53,13 @@
     </div>
 
     <div v-show="!connected" class="mb-4 w-full text-center">
-      <button class="btn mx-auto px-4 py-1" @click="connect">Connect</button>
+      <button class="btn mx-auto px-4 py-1" :disabled="busy" @click="connect">
+        {{ busy ? 'Connecting...' : 'Connect' }}
+      </button>
       <div class="mt-3 flex justify-center text-sm">Reboot to download mode before connecting.</div>
       <div class="mt-2 flex justify-center gap-2 text-xs text-black/60 dark:text-white/70">
         <span>Using {{ transportLabel }}</span>
-        <button class="cursor-pointer underline" @click="toggleTransport">
+        <button class="cursor-pointer underline" :disabled="busy" @click="toggleTransport">
           Use {{ altTransportLabel }} instead
         </button>
       </div>
@@ -76,7 +80,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import libmjolnir, { OdinDevice, libpit, type DeviceOptions } from '@lineageos-infra/libmjolnir'
 import ConfirmDialog from '@/components/utils/ConfirmDialog.vue'
 import formatFileSize from '@/utils/formatFileSize'
@@ -85,14 +89,16 @@ type Mode = 'idle' | 'flash' | 'awaiting-flash'
 
 const connected = ref(false)
 const ready = ref(false)
-const device = ref<OdinDevice | null>(null)
+const busy = ref(false)
+const device = shallowRef<OdinDevice | null>(null)
 const transport = ref<'webusb' | 'webserial'>(isWindows() ? 'webserial' : 'webusb')
 const partition = ref('')
 const mode = ref<Mode>('idle')
 const inputValue = ref('')
 const isDragging = ref(false)
 const pendingConfirm = ref<{ file: File; partition: string } | null>(null)
-const devicePit = ref<libpit.PitData | null>(null)
+const devicePit = shallowRef<libpit.PitData | null>(null)
+let unmounted = false
 
 // Partition names are mostly upper-case in the PIT; mirror that as the user types
 watch(inputValue, (value) => {
@@ -135,12 +141,26 @@ const confirmTitle = computed(() => {
   return c ? `Flash ${c.file.name} to partition ${c.partition}?` : ''
 })
 
-onUnmounted(() => {
+function resetState() {
   connected.value = false
   ready.value = false
   device.value = null
   partition.value = ''
   devicePit.value = null
+  mode.value = 'idle'
+  inputValue.value = ''
+  pendingConfirm.value = null
+}
+
+onUnmounted(() => {
+  unmounted = true
+  const dev = device.value
+  const wasBusy = busy.value
+  resetState()
+  if (dev) {
+    const cleanup = wasBusy ? Promise.resolve() : dev.endSession().catch(() => {})
+    void cleanup.finally(() => dev.close().catch(() => {}))
+  }
 })
 
 // WebUSB on Linux/macOS, Web Serial on Windows (no WinUSB driver swap needed)
@@ -153,34 +173,51 @@ function isWindows() {
 }
 
 async function connect() {
+  if (busy.value) return
+  busy.value = true
+  let dev: OdinDevice | null = null
   try {
     const options: Partial<DeviceOptions> = {
       logging: false,
       timeout: 15000,
       logger: (_level, ...data) => props.appendLog([...data].join(' '))
     }
-    const dev =
+    dev =
       transport.value === 'webserial'
         ? await libmjolnir.requestSerialDevice(options)
         : await libmjolnir.requestDevice(options)
+    if (unmounted) return
     await dev.initialize()
+    if (unmounted) {
+      await dev.close().catch(() => {})
+      return
+    }
 
     props.clearLog()
     device.value = dev
     connected.value = true
 
     dev.onDisconnect(() => {
-      connected.value = false
-      ready.value = false
-      device.value = null
-      devicePit.value = null
-      mode.value = 'idle'
+      if (device.value !== dev) return
+      resetState()
     })
 
     await printPit()
+    if (unmounted || device.value !== dev) {
+      await dev.close().catch(() => {})
+      return
+    }
     ready.value = true
   } catch (err) {
+    if (dev) {
+      await dev.close().catch(() => {})
+    }
+    if (!dev || device.value === dev) {
+      resetState()
+    }
     props.appendLog(String(err))
+  } finally {
+    busy.value = false
   }
 }
 
@@ -207,6 +244,7 @@ async function printPit() {
 
 // Flash partition
 function promptFlashImage() {
+  if (busy.value) return
   mode.value = 'flash'
   inputValue.value = ''
   void nextTick(() => inputRef.value?.focus())
@@ -238,18 +276,36 @@ function flashImageExec(event: Event) {
 
 async function confirmFlash() {
   const c = pendingConfirm.value
-  if (!c) return
+  const dev = device.value
+  if (!c || !dev || busy.value) return
   pendingConfirm.value = null
   partition.value = ''
   mode.value = 'idle'
-  props.appendLog(`${c.partition} upload start`)
-  await device.value?.flashPartition(c.partition, c.file)
-  props.appendLog(`${c.partition} upload successful`)
+  busy.value = true
+  try {
+    props.appendLog(`${c.partition} upload start`)
+    await dev.flashPartition(c.partition, c.file)
+    props.appendLog(`${c.partition} upload successful`)
+  } catch (err) {
+    props.appendLog(`Flash failed: ${String(err)}`)
+  } finally {
+    busy.value = false
+  }
 }
 
 // Reboot
 async function reboot() {
-  await device.value?.reboot()
+  const dev = device.value
+  if (!dev || busy.value) return
+  busy.value = true
+  try {
+    props.appendLog('Rebooting device...')
+    await dev.reboot()
+  } catch (err) {
+    props.appendLog(`Reboot failed: ${String(err)}`)
+  } finally {
+    busy.value = false
+  }
 }
 
 function submitInput() {
