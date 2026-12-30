@@ -1,10 +1,15 @@
 import forge from 'node-forge'
 import { sha1, sha256 } from '@awasm/noble'
-import type { CryptoRequest, VerifyResult } from './CryptoService'
+import type { CryptoRequest, CryptoResponse, VerifyResult } from './CryptoService'
 import { BRAND_NAME, SIGNING_KEY_FINGERPRINT } from './config'
 
-const u8ArrayToString = (data: Uint8Array): string =>
-  String.fromCharCode.apply(null, Array.from(data))
+const u8ArrayToString = (data: Uint8Array): string => {
+  let result = ''
+  for (let i = 0; i < data.length; i++) {
+    result += String.fromCharCode(data[i])
+  }
+  return result
+}
 
 const verifyPackage = async (blob: Blob): Promise<VerifyResult> => {
   if (blob.size < 6) {
@@ -22,6 +27,13 @@ const verifyPackage = async (blob: Blob): Promise<VerifyResult> => {
     return {
       status: false,
       msg: 'No signature in file (no footer)'
+    }
+  }
+
+  if (commentSize + 22 > blob.size || signatureStart <= 6 || signatureStart > commentSize) {
+    return {
+      status: false,
+      msg: 'No signature in file (bad footer)'
     }
   }
 
@@ -48,11 +60,13 @@ const verifyPackage = async (blob: Blob): Promise<VerifyResult> => {
   const signature = new Uint8Array(
     await blob.slice(blob.size - signatureStart, blob.size - 6).arrayBuffer()
   )
-  const asn = forge.asn1.fromDer(u8ArrayToString(signature))
-  let pkcs
+  let pkcs: forge.pkcs7.PkcsSignedData & { rawCapture?: { signature?: string } }
 
   try {
-    pkcs = forge.pkcs7.messageFromAsn1(asn)
+    const asn = forge.asn1.fromDer(u8ArrayToString(signature))
+    pkcs = forge.pkcs7.messageFromAsn1(asn) as forge.pkcs7.PkcsSignedData & {
+      rawCapture?: { signature?: string }
+    }
   } catch (e) {
     return {
       status: false,
@@ -60,7 +74,14 @@ const verifyPackage = async (blob: Blob): Promise<VerifyResult> => {
     }
   }
 
-  const certificate = (pkcs as forge.pkcs7.PkcsSignedData).certificates[0]
+  const certificate = pkcs.certificates?.[0]
+  if (!certificate || !pkcs.rawCapture?.signature) {
+    return {
+      status: false,
+      msg: 'No signature in file (missing certificate)'
+    }
+  }
+
   const signInfo = {
     // Subject
     commonName: certificate.subject.getField('CN')?.value,
@@ -154,6 +175,15 @@ const hashBlob = async (blob: Blob): Promise<string> => {
 
 self.onmessage = async (event: MessageEvent<CryptoRequest>) => {
   const { type, blob } = event.data
-  const result = type === 'sha256' ? await hashBlob(blob) : await verifyPackage(blob)
-  self.postMessage(result)
+  try {
+    const result = type === 'sha256' ? await hashBlob(blob) : await verifyPackage(blob)
+    const response: CryptoResponse<typeof result> = { ok: true, result }
+    self.postMessage(response)
+  } catch (e) {
+    const response: CryptoResponse<never> = {
+      ok: false,
+      error: e instanceof Error ? e.message : String(e)
+    }
+    self.postMessage(response)
+  }
 }

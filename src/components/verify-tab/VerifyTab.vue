@@ -160,7 +160,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, useTemplateRef } from 'vue'
+import { computed, onUnmounted, ref, shallowRef, useTemplateRef } from 'vue'
 import { DeltaArchiveManifest } from '@/ota/update_metadata'
 import { useUiStore } from '@/stores/ui'
 import CryptoService from '@/services/CryptoService'
@@ -176,13 +176,14 @@ useSeoMeta({
 })
 const store = useUiStore()
 const input = useTemplateRef('input')
-const payloadMetadata = ref<DeltaArchiveManifest | null>(null)
+const payloadMetadata = shallowRef<DeltaArchiveManifest | null>(null)
 const metadataExpanded = ref(false)
 const verifyResult = ref('')
 const verifySignInfo = ref<SignInfo | null>(null)
 const fileName = ref('')
 const isVerified = ref(false)
 const isVerifying = ref(false)
+let abortController: AbortController | null = null
 
 const partitions = computed(() =>
   [...(payloadMetadata.value?.partitions ?? [])].sort((a, b) =>
@@ -200,6 +201,9 @@ const toggleMetadata = () => {
 }
 
 const fileDragOver = (event: DragEvent) => {
+  if (isVerifying.value) {
+    return
+  }
   if (event.currentTarget instanceof HTMLElement) {
     event.currentTarget.classList.add(
       'bg-brand-primary/10!',
@@ -227,6 +231,9 @@ const fileDropped = async (event: DragEvent) => {
       'dark:border-white/10'
     )
   }
+  if (isVerifying.value) {
+    return
+  }
   if (event.dataTransfer?.files) {
     await verifyFile(event.dataTransfer.files[0])
   }
@@ -246,39 +253,59 @@ const verifyClicked = () => {
 }
 
 const verifyFile = async (blob?: File) => {
-  if (!blob) {
+  if (!blob || isVerifying.value) {
     return
   }
   payloadMetadata.value = null
   metadataExpanded.value = false
   verifyResult.value = ''
+  verifySignInfo.value = null
+  fileName.value = ''
+  isVerified.value = false
   isVerifying.value = true
+  const controller = new AbortController()
+  abortController = controller
+  store.startRequest()
   try {
     const [result, metadata] = await Promise.all([
-      CryptoService.verifyPackage(blob),
+      CryptoService.verifyPackage(blob, controller.signal),
       PayloadMetadataService.readMetadataFromOta(blob)
     ])
+    if (controller.signal.aborted) {
+      return
+    }
     fileName.value = blob.name
     isVerified.value = result.status
     verifyResult.value = result.msg
     verifySignInfo.value = result.signInfo ?? null
     payloadMetadata.value = metadata
+  } catch (err) {
+    if (controller.signal.aborted) {
+      return
+    }
+    fileName.value = blob.name
+    isVerified.value = false
+    verifyResult.value = `Verification failed (${err instanceof Error ? err.message : String(err)})`
+    verifySignInfo.value = null
+    payloadMetadata.value = null
   } finally {
+    if (abortController === controller) {
+      abortController = null
+    }
     isVerifying.value = false
+    store.endRequest()
   }
 }
 
 const verifyFileInput = async (event: Event) => {
   if (event.currentTarget instanceof HTMLInputElement) {
-    await verifyFile(event.currentTarget.files?.[0])
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    await verifyFile(file)
   }
 }
 
-watch(isVerifying, (val) => {
-  if (val) {
-    store.startRequest()
-  } else {
-    store.endRequest()
-  }
+onUnmounted(() => {
+  abortController?.abort()
 })
 </script>
